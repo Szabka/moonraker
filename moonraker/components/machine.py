@@ -112,7 +112,8 @@ class Machine:
             "none": BaseProvider,
             "systemd_cli": SystemdCliProvider,
             "systemd_dbus": SystemdDbusProvider,
-            "supervisord_cli": SupervisordCliProvider
+            "supervisord_cli": SupervisordCliProvider,
+            "daemontools": DaemontoolsProvider
         }
         self.provider_type = config.get('provider', 'systemd_dbus')
         pclass = providers.get(self.provider_type)
@@ -1605,6 +1606,84 @@ class SupervisordCliProvider(BaseProvider):
             return service_info
         service_info["properties"] = dict(spv_config[section_name])
         return service_info
+
+
+class DaemontoolsProvider(BaseProvider):
+    def __init__(self, config: ConfigHelper) -> None:
+        super().__init__(config)
+        default_svc_dir = str(pathlib.Path.home() / "services")
+        self.services_dir = pathlib.Path(
+            config.get("daemontools_services_dir", default_svc_dir)
+        ).expanduser()
+
+    async def initialize(self) -> None:
+        await self._detect_active_services()
+        if self.available_services:
+            await self._update_service_status(0, notify=True)
+            pstats: ProcStats = self.server.lookup_component('proc_stats')
+            pstats.register_stat_callback(self._update_service_status)
+
+    async def do_service_action(
+        self, action: str, service_name: str
+    ) -> None:
+        svc_path = str(self.services_dir / service_name)
+        if action == "restart":
+            await self.shell_cmd.exec_cmd(f"svc -t {svc_path}")
+        elif action == "start":
+            await self.shell_cmd.exec_cmd(f"svc -u {svc_path}")
+        elif action == "stop":
+            await self.shell_cmd.exec_cmd(f"svc -d {svc_path}")
+        else:
+            raise self.server.error(
+                f"Invalid service action '{action}'", 503
+            )
+
+    async def _get_svc_state(self, service_name: str) -> str:
+        svc_path = str(self.services_dir / service_name)
+        try:
+            resp = await self.shell_cmd.exec_cmd(
+                f"svstat {svc_path}", log_complete=False
+            )
+            return "running" if ": up" in resp else "stopped"
+        except Exception:
+            return "unknown"
+
+    async def _detect_active_services(self) -> None:
+        machine: Machine = self.server.lookup_component("machine")
+        if not self.services_dir.is_dir():
+            logging.info(
+                f"Daemontools services dir not found: {self.services_dir}"
+            )
+            return
+        for svc_dir in sorted(self.services_dir.iterdir()):
+            if not svc_dir.is_dir() or not (svc_dir / "run").exists():
+                continue
+            sname = svc_dir.name
+            if machine.is_service_allowed(sname):
+                self.available_services[sname] = {
+                    'active_state': "unknown",
+                    'sub_state': "unknown"
+                }
+
+    async def _update_service_status(
+        self, sequence: int, notify: bool = True
+    ) -> None:
+        if sequence % 2:
+            return
+        for svc_name in list(self.available_services.keys()):
+            sub_state = await self._get_svc_state(svc_name)
+            active_state = "active" if sub_state == "running" else "inactive"
+            new_state: Dict[str, str] = {
+                'active_state': active_state,
+                'sub_state': sub_state
+            }
+            if self.available_services[svc_name] != new_state:
+                self.available_services[svc_name] = new_state
+                if notify:
+                    self.server.send_event(
+                        "machine:service_state_changed",
+                        {svc_name: new_state}
+                    )
 
 
 # Install validation
